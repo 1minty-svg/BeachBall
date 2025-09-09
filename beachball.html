@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Пляжный Волейбол (Белый мяч)</title>
+    
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; }
+        #game-container { width: 100vw; height: 100vh; display: flex; justify-content: center; align-items: center; position: relative; }
+        canvas { max-width: 100%; max-height: 100%; object-fit: contain; }
+        .overlay-text { position: absolute; left: 50%; transform: translateX(-50%); color: white; text-shadow: 3px 3px 6px rgba(0,0,0,0.7); text-align: center; z-index: 10; }
+        #score { top: 20px; font-size: 48px; }
+        #goal-message { top: 40%; font-size: 80px; font-weight: bold; display: none; }
+    </style>
+</head>
+<body>
+    <div id="game-container"></div>
+    <div id="score" class="overlay-text">0 - 0</div>
+    <div id="goal-message" class="overlay-text"></div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+    
+    <script>
+        const { Engine, Render, Runner, World, Bodies, Body, Events, Vector } = Matter;
+
+        // --- НАСТРОЙКИ ИГРЫ ---
+        const GAME_WIDTH = 1920;
+        const GAME_HEIGHT = 1080;
+        const MAX_FALL_SPEED = 35;
+        const ROUND_DELAY = 2500;
+
+        let gameState = 'playing';
+        let servingPlayer = 1; 
+        
+        const cat = { default: 0x0001, ball: 0x0002, player: 0x0004, centerWall: 0x0008, net: 0x0010 };
+        let score = { player1: 0, player2: 0 };
+        const keys = {};
+
+        let player1State = { onGround: false, hasDoubleJump: false };
+        let player2State = { onGround: false, hasDoubleJump: false };
+        
+        const dashSettings = {
+            timeout: 250,
+            velocity: 45,
+            duration: 100
+        };
+        let player1Dash = { lastTap: { KeyA: 0, KeyD: 0 }, endTime: 0 };
+        let player2Dash = { lastTap: { ArrowLeft: 0, ArrowRight: 0 }, endTime: 0 };
+
+        const goalMessageEl = document.getElementById('goal-message');
+
+        // --- ИНИЦИАЛИЗАЦИЯ ДВИЖКА ---
+        const engine = Engine.create();
+        const world = engine.world;
+        engine.world.gravity.y = 3.0;
+
+        const render = Render.create({ element: document.getElementById('game-container'), engine: engine, options: { width: GAME_WIDTH, height: GAME_HEIGHT, wireframes: false, background: '#87CEEB' } });
+
+        // --- СОЗДАНИЕ ОБЪЕКТОВ ---
+        const ground = Bodies.rectangle(GAME_WIDTH / 2, GAME_HEIGHT - 10, GAME_WIDTH, 20, { isStatic: true, label: 'ground', render: { fillStyle: '#BDB76B' }, collisionFilter: { category: cat.default } });
+        const net = Bodies.rectangle(GAME_WIDTH / 2, GAME_HEIGHT - 195, 50, 350, { isStatic: true, render: { fillStyle: '#ffffff' }, collisionFilter: { category: cat.net, mask: cat.ball } });
+        const wallOptions = { isStatic: true, friction: 0, restitution: 0.5, render: { visible: false }, collisionFilter: { category: cat.default } };
+        const leftWall = Bodies.rectangle(-25, GAME_HEIGHT / 2, 50, 99999, wallOptions);
+        const rightWall = Bodies.rectangle(GAME_WIDTH + 25, GAME_HEIGHT / 2, 50, 99999, wallOptions);
+        const centerWall = Bodies.rectangle(GAME_WIDTH / 2, GAME_HEIGHT / 2, 50, GAME_HEIGHT, { isStatic: true, render: { visible: false }, collisionFilter: { category: cat.centerWall, mask: cat.player } });
+        const playerOptions = { inertia: Infinity, friction: 0.05, collisionFilter: { category: cat.player, mask: cat.default | cat.ball | cat.player | cat.centerWall } };
+        const playerRadius = 75; 
+        const playerY = GAME_HEIGHT - 20 - playerRadius; 
+        const player1 = Bodies.circle(150, playerY, playerRadius, { ...playerOptions, label: 'player1', render: { fillStyle: '#C44D58' } });
+        const player2 = Bodies.circle(GAME_WIDTH - 150, playerY, playerRadius, { ...playerOptions, label: 'player2', render: { fillStyle: '#4ECDC4' } });
+        
+        let ball;
+        function createBall() {
+            return Bodies.circle(0, 0, 80, { 
+                restitution: 0.95, 
+                frictionAir: 0.02, 
+                density: 0.0005, 
+                label: 'ball', 
+                collisionFilter: { 
+                    category: cat.ball, 
+                    mask: cat.default | cat.player | cat.net 
+                }, 
+                render: {
+                    fillStyle: '#FFFFFF'
+                } 
+            }); 
+        }
+        
+        // --- УПРАВЛЕНИЕ ---
+        window.addEventListener('keydown', (e) => {
+            if (keys[e.code]) return;
+            keys[e.code] = true;
+            
+            const now = Date.now();
+            const JUMP_FORCE = -28;
+
+            if (e.code === 'KeyA') {
+                if (now - player1Dash.lastTap.KeyA < dashSettings.timeout) {
+                    player1Dash.endTime = now + dashSettings.duration;
+                    Body.setVelocity(player1, { x: -dashSettings.velocity, y: player1.velocity.y });
+                }
+                player1Dash.lastTap.KeyA = now;
+            } else if (e.code === 'KeyD') {
+                if (now - player1Dash.lastTap.KeyD < dashSettings.timeout) {
+                    player1Dash.endTime = now + dashSettings.duration;
+                    Body.setVelocity(player1, { x: dashSettings.velocity, y: player1.velocity.y });
+                }
+                player1Dash.lastTap.KeyD = now;
+            } else if (e.code === 'ArrowLeft') {
+                if (now - player2Dash.lastTap.ArrowLeft < dashSettings.timeout) {
+                    player2Dash.endTime = now + dashSettings.duration;
+                    Body.setVelocity(player2, { x: -dashSettings.velocity, y: player2.velocity.y });
+                }
+                player2Dash.lastTap.ArrowLeft = now;
+            } else if (e.code === 'ArrowRight') {
+                if (now - player2Dash.lastTap.ArrowRight < dashSettings.timeout) {
+                    player2Dash.endTime = now + dashSettings.duration;
+                    Body.setVelocity(player2, { x: dashSettings.velocity, y: player2.velocity.y });
+                }
+                player2Dash.lastTap.ArrowRight = now;
+            }
+
+            if (e.code === 'KeyW') {
+                if (player1State.onGround) { Body.setVelocity(player1, { x: player1.velocity.x, y: JUMP_FORCE }); player1State.hasDoubleJump = true; } 
+                else if (player1State.hasDoubleJump) { Body.setVelocity(player1, { x: player1.velocity.x, y: JUMP_FORCE }); player1State.hasDoubleJump = false; }
+            }
+            if (e.code === 'ArrowUp') {
+                if (player2State.onGround) { Body.setVelocity(player2, { x: player2.velocity.x, y: JUMP_FORCE }); player2State.hasDoubleJump = true; } 
+                else if (player2State.hasDoubleJump) { Body.setVelocity(player2, { x: player2.velocity.x, y: JUMP_FORCE }); player2State.hasDoubleJump = false; }
+            }
+        });
+        window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+        // --- ИГРОВАЯ ЛОГИКА ---
+        Events.on(engine, 'beforeUpdate', (event) => {
+            const now = Date.now();
+            
+            if (now > player1Dash.endTime) {
+                if (keys['KeyA']) Body.setVelocity(player1, { x: -14, y: player1.velocity.y });
+                else if (keys['KeyD']) Body.setVelocity(player1, { x: 14, y: player1.velocity.y });
+                else Body.setVelocity(player1, { x: 0, y: player1.velocity.y });
+            }
+            
+            if (now > player2Dash.endTime) {
+                if (keys['ArrowLeft']) Body.setVelocity(player2, { x: -14, y: player2.velocity.y });
+                else if (keys['ArrowRight']) Body.setVelocity(player2, { x: 14, y: player2.velocity.y });
+                else Body.setVelocity(player2, { x: 0, y: player2.velocity.y });
+            }
+
+            if (keys['KeyS'] && !player1State.onGround) Body.applyForce(player1, player1.position, { x: 0, y: player1.mass * 0.02 });
+            if (keys['ArrowDown'] && !player2State.onGround) Body.applyForce(player2, player2.position, { x: 0, y: player2.mass * 0.02 });
+            
+            if (player1.velocity.y > MAX_FALL_SPEED) Body.setVelocity(player1, { x: player1.velocity.x, y: MAX_FALL_SPEED });
+            if (player2.velocity.y > MAX_FALL_SPEED) Body.setVelocity(player2, { x: player2.velocity.x, y: MAX_FALL_SPEED });
+
+            if (gameState === 'playing') {
+                const groundY = GAME_HEIGHT - 20;
+                if (ball.position.y > groundY - ball.circleRadius) {
+                    gameState = 'scored';
+                    let winner;
+                    if (ball.position.x < GAME_WIDTH / 2) { winner = 2; score.player2++; } 
+                    else { winner = 1; score.player1++; }
+                    servingPlayer = winner;
+                    updateScore();
+                    showGoalMessage(`Игрок ${winner} забил!`);
+                    setTimeout(prepareServe, ROUND_DELAY);
+                }
+            }
+        });
+
+        // --- Коллизии ---
+        Events.on(engine, 'collisionStart', (event) => {
+            event.pairs.forEach(pair => {
+                const { bodyA, bodyB } = pair;
+                if (bodyA.label === 'player1' && bodyB.label === 'ground' || bodyA.label === 'ground' && bodyB.label === 'player1') player1State.onGround = true;
+                if (bodyA.label === 'player2' && bodyB.label === 'ground' || bodyA.label === 'ground' && bodyB.label === 'player2') player2State.onGround = true;
+
+                if (gameState === 'serving') {
+                    if ((bodyA.label === 'ball' && bodyB.label === `player${servingPlayer}`) || (bodyB.label === 'ball' && bodyA.label === `player${servingPlayer}`)) {
+                        const servingPlayerBody = (player1.label === `player${servingPlayer}`) ? player1 : player2;
+                        activateBall(servingPlayerBody);
+                    }
+                }
+            });
+        });
+        Events.on(engine, 'collisionEnd', (event) => {
+            event.pairs.forEach(pair => {
+                const { bodyA, bodyB } = pair;
+                if (bodyA.label === 'player1' && bodyB.label === 'ground' || bodyA.label === 'ground' && bodyB.label === 'player1') player1State.onGround = false;
+                if (bodyA.label === 'player2' && bodyB.label === 'ground' || bodyA.label === 'ground' && bodyB.label === 'player2') player2State.onGround = false;
+            });
+        });
+        
+        // --- Вспомогательные функции ---
+        function updateScore() { document.getElementById('score').innerText = `${score.player1} - ${score.player2}`; }
+        function showGoalMessage(message) { goalMessageEl.innerText = message; goalMessageEl.style.display = 'block'; }
+        function hideGoalMessage() { goalMessageEl.style.display = 'none'; }
+        function resetPlayers() { Body.setPosition(player1, { x: 150, y: playerY }); Body.setVelocity(player1, { x: 0, y: 0 }); Body.setPosition(player2, { x: GAME_WIDTH - 150, y: playerY }); Body.setVelocity(player2, { x: 0, y: 0 }); }
+        function spawnBallForServe() {
+            if (ball) World.remove(world, ball);
+            ball = createBall();
+            const serveX = (servingPlayer === 1) ? GAME_WIDTH / 5 : GAME_WIDTH * 4 / 5;
+            const serveY = GAME_HEIGHT * 2 / 3;
+            Body.setPosition(ball, { x: serveX, y: serveY });
+            Body.setStatic(ball, true);
+            ball.render.opacity = 0.5;
+            World.add(world, ball);
+        }
+        function activateBall(playerBody) { Body.setStatic(ball, false); ball.render.opacity = 1; Body.setVelocity(ball, { x: playerBody.velocity.x * 0.5, y: -15 }); gameState = 'playing'; }
+        function prepareServe() { hideGoalMessage(); resetPlayers(); spawnBallForServe(); gameState = 'serving'; }
+
+        // --- ЗАПУСК ---
+        World.add(world, [ground, net, leftWall, rightWall, centerWall, player1, player2]);
+        prepareServe();
+        Render.run(render);
+        const runner = Runner.create();
+        Runner.run(runner, engine);
+
+    </script>
+</body>
+</html>
